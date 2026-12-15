@@ -1,76 +1,119 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { menus } from './menus.data.js';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma, type Menu } from '../generated/prisma/client.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+import type { CreateMenuDto, UpdateMenuDto } from '../schemas/menus.schemas.js';
 
 @Injectable()
 export class MenusService {
-  private items = [...menus];
-  private nextId = 11;
+  constructor(private readonly prisma: PrismaService) {}
 
-  findAll(
+  async findAll(
     shop: string | undefined,
     maxPrice: number | undefined,
     page: number,
     limit: number,
   ) {
-    let filtered = this.items;
-
-    if (shop !== undefined) {
-      filtered = filtered.filter((m) => m.shop === shop);
-    }
-
-    if (maxPrice !== undefined) {
-      filtered = filtered.filter((m) => m.price <= maxPrice);
-    }
-    const start = (page - 1) * limit;
-    return {
-      data: filtered.slice(start, start + limit),
-      meta: {
-        page,
-        limit,
-        total: filtered.length,
-        totalPages: Math.ceil(filtered.length / limit),
-      },
+    const where: Prisma.MenuWhereInput = {
+      ...(shop !== undefined && { shop }),
+      ...(maxPrice !== undefined && { price: { lte: maxPrice } }),
     };
-  }
-
-  search(keyword: string) {
-    const k = keyword.trim().toLowerCase();
-    return this.items.filter((m) => {
-      const text = `${m.name} ${m.shop}`.toLowerCase();
-      return text.includes(k);
+    return this.prisma.$transaction(async (tx) => {
+      const total = await tx.menu.count({ where });
+      const totalPages = Math.ceil(total / limit);
+      const data =
+        page > totalPages
+          ? []
+          : await tx.menu.findMany({
+              where,
+              skip: (page - 1) * limit,
+              take: limit,
+              orderBy: { id: 'asc' },
+            });
+      return {
+        data: data.map((m) => this.toResponse(m)),
+        meta: { page, limit, total, totalPages },
+      };
     });
   }
 
-  findOne(id: number) {
-    const menu = this.items.find((m) => m.id === id);
-    if (!menu) {
-      throw new NotFoundException(`ไม่พบเมนูรหัส ${id}`);
+  async search(keyword: string) {
+    const needle = keyword.trim().toLowerCase();
+    const rows = await this.prisma.$queryRaw<Menu[]>`
+      SELECT id, name, shop, category, price,
+             spicy_level AS spicyLevel, sku, createdAt
+      FROM menus
+      WHERE LOCATE(
+        CAST(${needle} AS BINARY),
+        CAST(LOWER(CONCAT(name, ' ', shop)) AS BINARY)
+      ) > 0
+      ORDER BY id ASC
+    `;
+    return rows.map((m) => this.toResponse(m));
+  }
+
+  async findOne(id: number) {
+    const menu = await this.prisma.menu.findUnique({ where: { id } });
+    if (!menu) throw new NotFoundException(`ไม่พบเมนูรหัส ${id}`);
+    return this.toResponse(menu);
+  }
+
+  async create(data: CreateMenuDto) {
+    try {
+      return this.toResponse(await this.prisma.menu.create({ data }));
+    } catch (error) {
+      throw this.toHttpError(error);
     }
-    return menu;
   }
 
-  create(input: Omit<(typeof menus)[number], 'id'>) {
-    //Omit คือ ตัวช่วยของ TypeScript ที่ "ตัดบางฟิลด์ออกจาก type"แล้วเราจะตัดบางฟิลด์ทำไม เพราะ ข้อมูลที่ "เข้ามา" กับข้อมูลที่ "เก็บจริง" ไม่ได้มีฟิลด์เหมือนกัน
-    const menu = {
-      id: this.nextId++,
-      name: input.name,
-      shop: input.shop,
-      category: input.category,
-      price: input.price,
-      spicyLevel: input.spicyLevel,
-    };
-    this.items.push(menu);
-    return menu;
+  async update(id: number, data: UpdateMenuDto) {
+    try {
+      return this.toResponse(
+        await this.prisma.menu.update({ where: { id }, data }),
+      );
+    } catch (error) {
+      throw this.toHttpError(error, id);
+    }
   }
 
-  update(id: number, changes: Partial<Omit<(typeof menus)[number], 'id'>>) {
-    const menu = this.findOne(id);
-    Object.assign(menu, changes);
-    return menu;
+  async remove(id: number): Promise<void> {
+    try {
+      await this.prisma.menu.delete({ where: { id } });
+    } catch (error) {
+      throw this.toHttpError(error, id);
+    }
   }
 
-  remove(id: number): void {
-    const menu = this.findOne(id);
-    this.items.splice(this.items.indexOf(menu), 1);
+  private toResponse(menu: Menu) {
+    return { ...menu, price: Number(menu.price) };
+  }
+
+  private toHttpError(error: unknown, id?: number): unknown {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return error;
+
+    if (error.code === 'P2025' && id !== undefined) {
+      return new NotFoundException(`ไม่พบเมนูรหัส ${id}`);
+    }
+    if (error.code === 'P2002') {
+      return new ConflictException({
+        statusCode: 409,
+        message: 'ข้อมูลซ้ำกับรายการที่มีอยู่แล้ว',
+        errors: [{ field: 'sku', message: 'sku นี้ถูกใช้ไปแล้ว' }],
+      });
+    }
+    if (error.code === 'P2000') {
+      return new BadRequestException({
+        statusCode: 400,
+        message: 'ข้อมูลที่ส่งมาไม่ถูกต้อง',
+        errors: [
+          { field: 'body', message: 'ข้อความยาวเกินขนาดที่ฐานข้อมูลรับได้' },
+        ],
+      });
+    }
+    return error;
   }
 }
